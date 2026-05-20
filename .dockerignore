@@ -1,0 +1,13 @@
+# Git / CI noise
+.git
+.github
+**/.pytest_cache
+**/__pycache__
+*.pyc
+.venv
+frontend/node_modules
+frontend/dist
+docs
+*.md
+.env
+.env.*

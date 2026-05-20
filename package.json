@@ -1,0 +1,5 @@
+{
+  "name": "cursor-ai-lab-3-workspace",
+  "private": true,
+  "description": "Monorepo root placeholder for tooling that walks parent package.json (Vite/Vitest)."
+}

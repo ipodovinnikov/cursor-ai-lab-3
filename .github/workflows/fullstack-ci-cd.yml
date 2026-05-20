@@ -1,0 +1,641 @@
+name: Full stack CI/CD (optimized)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Caching: explicit ~/.cache/pip + ~/.npm alongside setup-* caches, Vite + Docker GHA.
+# Parallelism: 4 backend shards + split security + Trivy + Docker build lane.
+# Security: SAST (CodeQL in codeql.yml) + deps (pip-audit, npm audit, Snyk) + Trivy fs.
+# Deploy: blue/green hooks + health checks + Actions cache last-known-good rollback.
+# Docs: docs/PIPELINE_OPTIMIZATION.md, docs/CI_PERFORMANCE.md
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Security — Python (parallel lane)
+  # ---------------------------------------------------------------------------
+  security-pip:
+    name: Security (pip-audit + bandit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        name: Cache pip downloads
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-dl-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-dl-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install audit tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install pip-audit bandit
+
+      - name: pip-audit
+        run: pip-audit -r requirements.txt --desc-on-exit --ignore-vuln GHSA-6w46-j5rx-g56g
+
+      - name: bandit
+        run: bandit -r app -ll -q -f txt
+
+  # ---------------------------------------------------------------------------
+  # Security — npm lockfile audit (parallel lane, no node_modules)
+  # ---------------------------------------------------------------------------
+  security-npm:
+    name: Security (npm audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        name: Cache global npm
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-global-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-global-
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: npm audit (lockfile only)
+        working-directory: frontend
+        run: npm audit --package-lock-only --audit-level=high
+
+  # ---------------------------------------------------------------------------
+  # Security — Trivy filesystem scan (dependency/CVE oriented)
+  # ---------------------------------------------------------------------------
+  security-trivy:
+    name: Security (Trivy fs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+          skip-dirs: frontend/node_modules,.venv,frontend/dist,.git
+
+  # ---------------------------------------------------------------------------
+  # Security — Snyk (parallel lane; skips when SNYK_TOKEN is empty)
+  # ---------------------------------------------------------------------------
+  security-snyk:
+    name: Security (Snyk OSS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        name: Cache pip downloads
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-dl-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-dl-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - uses: actions/cache@v4
+        name: Cache global npm
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-global-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-global-
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Snyk tests (Python + Node)
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SNYK_TOKEN:-}" ]]; then
+            echo "SNYK_TOKEN not configured; skipping Snyk."
+            exit 0
+          fi
+
+          npm install -g snyk@latest
+
+          snyk test --file=requirements.txt --package-manager=pip --severity-threshold=high
+
+          cd frontend
+          npm ci
+          snyk test --severity-threshold=high
+
+  # ---------------------------------------------------------------------------
+  # Backend tests — 4 parallel shards + pytest-xdist per shard
+  # ---------------------------------------------------------------------------
+  backend-tests:
+    name: Backend (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        name: Cache pip downloads
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-dl-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-dl-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest-xdist
+
+      - name: Pytest (shard + xdist)
+        run: |
+          set -euo pipefail
+          case "${{ matrix.shard }}" in
+            1)
+              pytest -n auto --dist loadscope \
+                tests/test_auth.py \
+                tests/test_authentication.py \
+                tests/test_validation.py
+              ;;
+            2)
+              pytest -n auto --dist loadscope \
+                tests/test_errors_and_validation.py \
+                tests/test_error_responses.py \
+                tests/test_rate_limit.py \
+                tests/test_performance.py
+              ;;
+            3)
+              pytest -n auto --dist loadscope \
+                tests/test_authorization.py \
+                tests/test_users.py \
+                tests/test_orders.py \
+                tests/test_crud.py
+              ;;
+            4)
+              pytest -n auto --dist loadscope \
+                tests/test_products.py
+              ;;
+            *)
+              echo "Unknown shard" >&2
+              exit 2
+              ;;
+          esac
+
+  # ---------------------------------------------------------------------------
+  # Frontend — npm caches + Vite cache + Vitest parallel workers
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Frontend (React)
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        name: Cache global npm
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-npm-global-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-npm-global-
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - uses: actions/cache@v4
+        name: Cache Vite (post-install)
+        with:
+          path: frontend/node_modules/.vite
+          key: ${{ runner.os }}-vite-${{ hashFiles('frontend/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-vite-
+
+      - run: npm run lint --if-present
+
+      - name: Test (parallel)
+        run: npm run test:ci --if-present || npm test
+
+      - run: npm run build
+
+      - name: Save Vite cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: frontend/node_modules/.vite
+          key: ${{ runner.os }}-vite-${{ hashFiles('frontend/package-lock.json') }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Performance — k6 smoke
+  # ---------------------------------------------------------------------------
+  performance-k6:
+    name: Performance (k6 smoke)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        name: Cache pip downloads
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-dl-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-dl-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install API
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Start API
+        run: |
+          waitress-serve --listen=127.0.0.1:5000 run:app &
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:5000/api/v1/health" >/dev/null; then
+              echo "API is up"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "API failed to start" >&2
+          exit 1
+
+      - uses: grafana/setup-k6-action@v1
+      - uses: grafana/run-k6-action@v1
+        with:
+          path: ./performance/k6/smoke-local.js
+        env:
+          BASE_URL: "http://127.0.0.1:5000"
+
+  # ---------------------------------------------------------------------------
+  # Docker — BuildKit + GHA layer cache
+  # ---------------------------------------------------------------------------
+  docker-build:
+    name: Docker (build + layer cache)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          tags: app:ci-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ---------------------------------------------------------------------------
+  # Merge gate + CI performance notes (GitHub Step Summary)
+  # ---------------------------------------------------------------------------
+  merge-gate:
+    name: Merge gate (all checks)
+    runs-on: ubuntu-latest
+    needs:
+      - security-pip
+      - security-npm
+      - security-trivy
+      - security-snyk
+      - backend-tests
+      - frontend
+      - performance-k6
+      - docker-build
+    if: ${{ always() }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Evaluate required checks
+        env:
+          SP: ${{ needs.security-pip.result }}
+          SN: ${{ needs.security-npm.result }}
+          TV: ${{ needs.security-trivy.result }}
+          SS: ${{ needs.security-snyk.result }}
+          BE: ${{ needs.backend-tests.result }}
+          FE: ${{ needs.frontend.result }}
+          K6: ${{ needs.performance-k6.result }}
+          DK: ${{ needs.docker-build.result }}
+        run: |
+          set -euo pipefail
+          echo "security-pip=$SP"
+          echo "security-npm=$SN"
+          echo "security-trivy=$TV"
+          echo "security-snyk=$SS"
+          echo "backend-tests=$BE"
+          echo "frontend=$FE"
+          echo "performance-k6=$K6"
+          echo "docker-build=$DK"
+          test "$SP" = "success"
+          test "$SN" = "success"
+          test "$TV" = "success"
+          test "$SS" = "success"
+          test "$BE" = "success"
+          test "$FE" = "success"
+          test "$K6" = "success"
+          test "$DK" = "success"
+
+      - name: Write CI performance summary
+        run: bash scripts/ci/write-ci-summary.sh
+
+  # ---------------------------------------------------------------------------
+  # Slack — failures anywhere in the main parallel graph
+  # ---------------------------------------------------------------------------
+  slack-notify-failures:
+    name: Slack (failures)
+    runs-on: ubuntu-latest
+    needs:
+      - security-pip
+      - security-npm
+      - security-trivy
+      - security-snyk
+      - backend-tests
+      - frontend
+      - performance-k6
+      - docker-build
+      - merge-gate
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Notify Slack if anything failed
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          SP: ${{ needs.security-pip.result }}
+          SN: ${{ needs.security-npm.result }}
+          TV: ${{ needs.security-trivy.result }}
+          SS: ${{ needs.security-snyk.result }}
+          BE: ${{ needs.backend-tests.result }}
+          FE: ${{ needs.frontend.result }}
+          K6: ${{ needs.performance-k6.result }}
+          DK: ${{ needs.docker-build.result }}
+          MG: ${{ needs.merge-gate.result }}
+        run: |
+          set -euo pipefail
+          failed=false
+          for pair in \
+            "security-pip=$SP" \
+            "security-npm=$SN" \
+            "security-trivy=$TV" \
+            "security-snyk=$SS" \
+            "backend-tests=$BE" \
+            "frontend=$FE" \
+            "performance-k6=$K6" \
+            "docker-build=$DK" \
+            "merge-gate=$MG"; do
+            name="${pair%%=*}"
+            result="${pair#*=}"
+            echo "$name=$result"
+            if [[ "$result" == "success" || "$result" == "skipped" ]]; then
+              continue
+            fi
+            failed=true
+          done
+
+          if [[ "$failed" != "true" ]]; then
+            echo "No Slack notification needed."
+            exit 0
+          fi
+
+          export JOB_RESULTS="$(printf '%s\n' \
+            "security-pip=$SP" \
+            "security-npm=$SN" \
+            "security-trivy=$TV" \
+            "security-snyk=$SS" \
+            "backend-tests=$BE" \
+            "frontend=$FE" \
+            "performance-k6=$K6" \
+            "docker-build=$DK" \
+            "merge-gate=$MG")"
+
+          bash scripts/ci/notify-slack-failure.sh
+
+  # ---------------------------------------------------------------------------
+  # Deploy — blue/green + health + monitoring
+  # ---------------------------------------------------------------------------
+  deploy-to-green:
+    name: Deploy (inactive slot)
+    runs-on: ubuntu-latest
+    needs: [merge-gate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    timeout-minutes: 30
+    environment:
+      name: production-green
+      url: ${{ vars.PREVIEW_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: dist
+
+      - name: Blue/green — deploy inactive + smoke
+        env:
+          CI_BLUE_GREEN_DEMO: "true"
+          ACTIVE_SLOT: ${{ vars.ACTIVE_SLOT }}
+          TARGET_SLOT: ${{ vars.TARGET_SLOT }}
+          PREVIEW_HEALTH_URL: ${{ vars.PREVIEW_HEALTH_URL }}
+        run: |
+          set -euo pipefail
+          export ACTIVE_SLOT="${ACTIVE_SLOT:-blue}"
+          export TARGET_SLOT="${TARGET_SLOT:-green}"
+          bash scripts/ci/blue-green-deploy.sh deploy-inactive
+          bash scripts/ci/blue-green-deploy.sh smoke
+
+      - name: Health check (preview / inactive slot)
+        env:
+          HEALTH_URL: ${{ vars.PREVIEW_HEALTH_URL }}
+        run: bash scripts/ci/health-check.sh
+
+      - name: Monitoring / alerting — deploy finished
+        if: always()
+        env:
+          MONITORING_WEBHOOK_URL: ${{ secrets.MONITORING_WEBHOOK_URL }}
+          PAGERDUTY_ROUTING_KEY: ${{ secrets.PAGERDUTY_ROUTING_KEY }}
+        run: bash scripts/ci/notify-monitoring.sh "deploy_to_green_${{ job.status }}"
+
+  promote-traffic:
+    name: Promote traffic (blue/green swap)
+    runs-on: ubuntu-latest
+    needs: [deploy-to-green]
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.deploy-to-green.result == 'success' }}
+    timeout-minutes: 20
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Promote
+        env:
+          CI_BLUE_GREEN_DEMO: "true"
+          ACTIVE_SLOT: ${{ vars.ACTIVE_SLOT }}
+          TARGET_SLOT: ${{ vars.TARGET_SLOT }}
+          PRODUCTION_HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
+        run: |
+          export ACTIVE_SLOT="${ACTIVE_SLOT:-blue}"
+          export TARGET_SLOT="${TARGET_SLOT:-green}"
+          bash scripts/ci/blue-green-deploy.sh promote
+
+      - name: Health check (production)
+        env:
+          HEALTH_URL: ${{ vars.PRODUCTION_HEALTH_URL }}
+        run: bash scripts/ci/health-check.sh
+
+      - name: Download bundle for last-known-good cache
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: promote-dist
+
+      - name: Save last-known-good bundle (Actions cache)
+        run: tar -czf lknf-frontend.tgz -C promote-dist .
+
+      - uses: actions/cache/save@v4
+        with:
+          path: lknf-frontend.tgz
+          key: lknf-fe-${{ github.ref }}-${{ github.sha }}
+
+      - name: Monitoring / alerting — promote success
+        if: success()
+        env:
+          MONITORING_WEBHOOK_URL: ${{ secrets.MONITORING_WEBHOOK_URL }}
+          PAGERDUTY_ROUTING_KEY: ${{ secrets.PAGERDUTY_ROUTING_KEY }}
+        run: bash scripts/ci/notify-monitoring.sh success
+
+      - name: Slack — promote health failure
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          JOB_RESULTS: "promote-traffic failed (likely health check)"
+        run: bash scripts/ci/notify-slack-failure.sh
+
+  rollback-production:
+    name: Rollback (restore last known-good)
+    runs-on: ubuntu-latest
+    needs: [deploy-to-green]
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.deploy-to-green.result == 'failure' }}
+    timeout-minutes: 20
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore last-known-good bundle (Actions cache)
+        id: lknf
+        uses: actions/cache/restore@v4
+        with:
+          path: lknf-frontend.tgz
+          key: lknf-fe-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            lknf-fe-${{ github.ref }}-
+
+      - name: Rollback (provider hooks + optional bundle restore)
+        env:
+          CI_BLUE_GREEN_DEMO: "true"
+          ACTIVE_SLOT: ${{ vars.ACTIVE_SLOT }}
+          TARGET_SLOT: ${{ vars.TARGET_SLOT }}
+        run: |
+          set -euo pipefail
+          export ACTIVE_SLOT="${ACTIVE_SLOT:-blue}"
+          export TARGET_SLOT="${TARGET_SLOT:-green}"
+          if [[ -f lknf-frontend.tgz ]]; then
+            export ROLLBACK_RESTORE_TGZ="$PWD/lknf-frontend.tgz"
+          else
+            echo "No cached last-known-good bundle tarball found for this ref."
+          fi
+          bash scripts/ci/blue-green-deploy.sh rollback
+
+      - name: Monitoring / alerting — rollback fired
+        if: always()
+        env:
+          MONITORING_WEBHOOK_URL: ${{ secrets.MONITORING_WEBHOOK_URL }}
+          PAGERDUTY_ROUTING_KEY: ${{ secrets.PAGERDUTY_ROUTING_KEY }}
+        run: bash scripts/ci/notify-monitoring.sh rollback
+
+      - name: Slack — rollback executed
+        if: always()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          JOB_RESULTS: "rollback-production job executed (deploy-to-green failed)"
+        run: bash scripts/ci/notify-slack-failure.sh
+
+  notify-pr-outcome:
+    name: Monitoring (PR summary)
+    runs-on: ubuntu-latest
+    needs: [merge-gate]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Notify
+        env:
+          MONITORING_WEBHOOK_URL: ${{ secrets.MONITORING_WEBHOOK_URL }}
+          PAGERDUTY_ROUTING_KEY: ${{ secrets.PAGERDUTY_ROUTING_KEY }}
+        run: bash scripts/ci/notify-monitoring.sh "pr_merge_gate_${{ needs.merge-gate.result }}"
